@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Магнитный Вальс — Ритм-рогалик осаждённого замка</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0e0a08;display:flex;align-items:center;justify-content:center;height:100vh;overflow:hidden;font-family:Georgia,serif;color:#e8dcc4}
+canvas{display:block;background:#1a1410;max-width:100vw;max-height:100vh}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+'use strict';
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = 960, H = 640;
+canvas.width = W; canvas.height = H;
+
+// ─── Константы ──────────────────────────────────────────────
+const MAP = 17;                       // нечётное число
+const FOV = Math.PI / 3;
+const HALF_FOV = FOV / 2;
+const RAYS = 160;                     // кол-во лучей (ширина полосы)
+const MAX_DEPTH = 14;
+const MOVE_SPEED = 0.055;             // клеток за тик движения
+const ROT_SPEED = 0.045;              // радиан за тик поворота
+const BPM = 72;
+const BEAT_MS = 60000 / BPM;          // ~833 мс
+const PERFECT_WIN = 0.08;             // доля такта
+const GOOD_WIN = 0.16;
+
+// ─── Состояние ──────────────────────────────────────────────
+let map, rooms, enemies, items;
+let player, beatClock, audioCtx;
+let gameState = 'menu';               // menu | play | dead | win
+let deathReason = '';
+let floorNum = 1;
+let messageText = '', messageTimer = 0;
+let flashHit = 0, flashPol = 0, flashPerfect = 0, flashGood = 0, flashMiss = 0;
+let noisePattern;
+
+function resetPlayer() {
+  player = {
+    x: 1.5, y: 1.5, dir: 0,         // угол в радианах
+    hp: 10, maxHp: 10,
+    groove: 50,
+    polarity: 1,                      // +1 рубин, -1 сапфир
+    moveT: 0, rotT: 0, attackT: 0, polT: 0,
+    alive: true,
+  };
+}
+
+// ─── Шумовая текстура ───────────────────────────────────────
+function buildNoise() {
+  const nc = document.createElement('canvas');
+  nc.width = nc.height = 128;
+  const nctx = nc.getContext('2d');
+  const id = nctx.createImageData(128, 128);
+  for (let i = 0; i < id.data.length; i += 4) {
+    const v = Math.random() * 255 | 0;
+    id.data[i] = id.data[i+1] = id.data[i+2] = v;
+    id.data[i+3] = 35;
+  }
+  nctx.putImageData(id, 0, 0);
+  noisePattern = ctx.createPattern(nc, 'repeat');
+}
+
+// ─── Аудио ──────────────────────────────────────────────────
+function initAudio() {
+  if (audioCtx) return;
+  try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch(e){}
+}
+function tone(freq, dur, type='sine', vol=0.12, when=0) {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime + when;
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.006);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+function sndBeat(strong) {
+  tone(strong ? 150 : 80, 0.1, 'triangle', strong ? 0.16 : 0.09);
+}
+function sndHit()   { tone(200, 0.12, 'sawtooth', 0.2); tone(100, 0.18, 'square', 0.07); }
+function sndHurt()  { tone(100, 0.35, 'sawtooth', 0.25); tone(60, 0.4, 'square', 0.1); }
+function sndStep()  { tone(55, 0.04, 'triangle', 0.07); }
+function sndPolarity(p) { tone(p > 0 ? 220 : 440, 0.4, 'sine', 0.2); tone(p > 0 ? 330 : 660, 0.3, 'triangle', 0.07, 0.04); }
+function sndDeath() { tone(50, 1.5, 'sawtooth', 0.3); tone(75, 1.2, 'square', 0.1, 0.1); }
+
+// ─── Генерация лабиринта (рекурсивный бэктрекинг на сетке комнат) ──
+function generateFloor() {
+  const size = MAP;
+  map = [];
+  for (let y = 0; y < size; y++) map.push(new Uint8Array(size).fill(1));
+
+  // carve corridors via recursive backtracker on odd cells
+  const stack = [{x:1, y:1}];
+  map[1][1] = 0;
+  const dirs = [[0,-2],[0,2],[-2,0],[2,0]];
+  while (stack.length) {
+    const cur = stack[stack.length-1];
+    const nb = [];
+    for (const [dx,dy] of dirs) {
+      const nx = cur.x+dx, ny = cur.y+dy;
+      if (nx>0 && nx<size-1 && ny>0 && ny<size-1 && map[ny][nx]===1) nb.push({x:nx,y:ny,dx,dy});
+    }
+    if (nb.length) {
+      const pick = nb[Math.random()*nb.length|0];
+      map[cur.y + pick.dy/2][cur.x + pick.dx/2] = 0;
+      map[pick.y][pick.x] = 0;
+      stack.push({x:pick.x, y:pick.y});
+    } else stack.pop();
+  }
+
+  // расширяем некоторые коридоры до комнат 3×3
+  rooms = [];
+  for (let i = 0; i < 5 + floorNum; i++) {
+    let rx = 1 + Math.random()*(size-4)|0, ry = 1 + Math.random()*(size-4)|0;
+    if (map[ry][rx]===0) {
+      for (let dy=-1;dy<=1;dy++) for(let dx=-1;dx<=1;dx++){
+        const yy=ry+dy,xx=rx+dx;
+        if(yy>=0&&yy<size&&xx>=0&&xx<size) map[yy][xx]=0;
+      }
+      rooms.push({cx:rx,cy:ry});
+    }
+  }
+  if (!rooms.length) rooms.push({cx:1,cy:1});
+
+  // старт
+  player.x = rooms[0].cx + 0.5;
+  player.y = rooms[0].cy + 0.5;
+  player.dir = 0;
+
+  // выход — последняя комната
+  const exitRoom = rooms[rooms.length-1];
+  map[exitRoom.cy][exitRoom.cx] = 2;   // 2 = портал выхода
+
+  // враги
+  enemies = [];
+  const types = ['pawn','pawn','spear','archer','shield'];
+  for (let i = 1; i < rooms.length; i++) {
+    const r = rooms[i];
+    const cnt = 1 + (Math.random()*1.5|0) + (floorNum/3|0);
+    for (let j = 0; j < Math.min(cnt,3); j++) {
+      let ex=r.cx+(Math.random()*2-1|0), ey=r.cy+(Math.random()*2-1|0);
+      if (ex<1||ey<1||ex>=size-1||ey>=size-1) continue;
+      if (map[ey][ex]!==0) continue;
+      const tp = types[Math.random()*types.length|0];
+      enemies.push(mkEnemy(tp, ex+0.5, ey+0.5));
+    }
+  }
+  // босс
+  enemies.push(mkEnemy('boss', exitRoom.cx+0.5, exitRoom.cy+0.5));
+
+  items = [];
+  // зелье в случайной комнате
+  for (let i = 1; i < rooms.length-1; i++) {
+    if (Math.random()<0.4) {
+      const r = rooms[i];
+      items.push({type:'potion', x:r.cx+0.5, y:r.cy+0.5, taken:false});
+    }
+  }
+}
+
+function mkEnemy(type, x, y) {
+  const defs = {
+    pawn:   {hp:3, dmg:1, q:1, spd:0.018, col:'#8b6f47'},
+    spear:  {hp:5, dmg:2, q:2, spd:0.014, col:'#6a5a42'},
+    archer: {hp:2, dmg:1, q:-1,spd:0.008, col:'#4a5a7d'},
+    shield: {hp:9, dmg:2, q:3, spd:0.010, col:'#5a4a6a'},
+    boss:   {hp:20+floorNum*8, dmg:3, q:3, spd:0.012, col:'#7a2a3a'},
+  };
+  const d = defs[type];
+  return {type, x, y, hp:d.hp, maxHp:d.hp, dmg:d.dmg, q:d.q, spd:d.spd, col:d.col,
+          moveCd: Math.random()*2|0, atkCd: 2, hitF:0, breath: Math.random()*6.28};
+}
+
+// ─── Raycasting ─────────────────────────────────────────────
+function castRays() {
+  const strips = [];
+  for (let i = 0; i < RAYS; i++) {
+    const rayAngle = player.dir - HALF_FOV + (i / (RAYS-1)) * FOV;
+    const rdx = Math.cos(rayAngle), rdy = Math.sin(rayAngle);
+    let mx = player.x|0, my = player.y|0;
+    const ddx = Math.abs(1/rdx), ddy = Math.abs(1/rdy);
+    let sx, sy, sdx, sdy;
+    if (rdx < 0) { sx=-1; sdx=(player.x-mx)*ddx; } else { sx=1; sdx=(mx+1-player.x)*ddx; }
+    if (rdy < 0) { sy=-1; sdy=(player.y-my)*ddy; } else { sy=1; sdy=(my+1-player.y)*ddy; }
+    let side=0, dist=0, tile=1;
+    for (let step=0; step<MAX_DEPTH*2; step++) {
+      if (sdx<sdy) { sdx+=ddx; mx+=sx; side=0; } else { sdy+=ddy; my+=sy; side=1; }
+      if (mx<0||my<0||mx>=MAP||my>=MAP) { dist=MAX_DEPTH; break; }
+      if (map[my][mx]>0) { tile=map[my][mx]; dist = side===0?(mx-player.x+(1-sx)/2)/rdx:(my-player.y+(1-sy)/2)/rdy; break; }
+    }
+    if (dist<0.01) dist=0.01;
+    const perpD = dist * Math.cos(rayAngle - player.dir);
+    const wallH = H / perpD;
+    strips.push({i, dist:perpD, wallH, side, tile, mx, my});
+  }
+  return strips;
+}
+
+// ─── Отрисовка ──────────────────────────────────────────────
+function drawScene(strips) {
+  const now = performance.now()/1000;
+  // небо
+  const skyG = ctx.createLinearGradient(0,0,0,H/2);
+  skyG.addColorStop(0,'#2a2018'); skyG.addColorStop(1,'#4a3828');
+  ctx.fillStyle = skyG; ctx.fillRect(0,0,W,H/2);
+  // пол
+  const flG = ctx.createLinearGradient(0,H/2,0,H);
+  flG.addColorStop(0,'#3a2818'); flG.addColorStop(1,'#1a1008');
+  ctx.fillStyle = flG; ctx.fillRect(0,H/2,W,H/2);
+
+  const stripW = W / RAYS;
+  const zBuf = new Float32Array(RAYS);
+
+  // стены
+  for (let i = 0; i < RAYS; i++) {
+    const s = strips[i];
+    zBuf[i] = s.dist;
+    const wh = Math.min(H*2, s.wallH);
+    const top = (H - wh) / 2;
+    const x = i * stripW;
+    const shade = Math.max(0.2, 1 - s.dist / MAX_DEPTH);
+    let r,g,b;
+    if (s.tile === 2) { r=220; g=190; b=100; }
+    else if (s.side===0) { r=140; g=100; b=70; }
+    else { r=110; g=80; b=55; }
+    r=r*shade|0; g=g*shade|0; b=b*shade|0;
+    // градиент стены
+    const wg = ctx.createLinearGradient(x,top,x,top+wh);
+    wg.addColorStop(0,`rgb(${Math.min(255,r+25)},${Math.min(255,g+20)},${Math.min(255,b+15)})`);
+    wg.addColorStop(0.5,`rgb(${r},${g},${b})`);
+    wg.addColorStop(1,`rgb(${r*0.5|0},${g*0.5|0},${b*0.5|0})`);
+    ctx.fillStyle = wg;
+    ctx.fillRect(x, top, stripW+1, wh);
+    // акварельное пятно на близких стенах
+    if (s.dist < 4 && s.tile !== 2) {
+      const bx=x+stripW/2+Math.sin(now+i)*3;
+      const by=top+wh/2+Math.cos(now*0.7+i)*5;
+      const bg2=ctx.createRadialGradient(bx,by,0,bx,by,wh*0.35);
+      bg2.addColorStop(0,`rgba(${Math.min(255,r+35)},${Math.min(255,g+25)},${Math.min(255,b+15)},0.2)`);
+      bg2.addColorStop(1,'rgba(0,0,0,0)');
+      ctx.fillStyle=bg2; ctx.fillRect(x,top,stripW+1,wh);
+    }
+    // выход — золотое свечение
+    if (s.tile === 2) {
+      const pulse = 0.5+0.5*Math.sin(now*3);
+      const gg=ctx.createRadialGradient(x+stripW/2,top+wh/2,0,x+stripW/2,top+wh/2,wh*0.5);
+      gg.addColorStop(0,`rgba(255,220,130,${0.25+pulse*0.2})`);
+      gg.addColorStop(1,'rgba(255,220,130,0)');
+      ctx.fillStyle=gg; ctx.fillRect(x,top,stripW+1,wh);
+    }
+  }
+
+  // спрайты (враги + предметы) сортированные по дальности
+  const sprites = [];
+  for (const e of enemies) {
+    if (e.hp <= 0) continue;
+    const dx=e.x-player.x, dy=e.y-player.y;
+    const dist=Math.sqrt(dx*dx+dy*dy);
+    let ang=Math.atan2(dy,dx)-player.dir;
+    while(ang>Math.PI) ang-=Math.PI*2;
+    while(ang<-Math.PI) ang+=Math.PI*2;
+    if (Math.abs(ang)<HALF_FOV+0.3 && dist>0.3) sprites.push({kind:'enemy',obj:e,dist,ang});
+  }
+  for (const it of items) {
+    if (it.taken) continue;
+    const dx=it.x-player.x, dy=it.y-player.y;
+    const dist=Math.sqrt(dx*dx+dy*dy);
+    let ang=Math.atan2(dy,dx)-player.dir;
+    while(ang>Math.PI) ang-=Math.PI*2;
+    while(ang<-Math.PI) ang+=Math.PI*2;
+    if (Math.abs(ang)<HALF_FOV+0.3 && dist>0.3) sprites.push({kind:'item',obj:it,dist,ang});
+  }
+  sprites.sort((a,b)=>b.dist-a.dist);
+
+  for (const sp of sprites) {
+    const screenX = W/2 + (sp.ang/HALF_FOV)*(W/2);
+    const sprH = Math.min(H*1.5, H/sp.dist*0.85);
+    const sprW = sprH * (sp.kind==='enemy'?0.7:0.4);
+    const sx = screenX - sprW/2;
+    const sy = (H-sprH)/2 + sprH*0.05;
+    // z-buffer check
+    const ci = screenX/stripW|0;
+    if (ci>=0 && ci<RAYS && sp.dist < zBuf[ci]) {
+      if (sp.kind==='enemy') drawEnemySprite(sp.obj, sx, sy, sprW, sprH, sp.dist);
+      else drawItemSprite(sp.obj, sx, sy, sprW, sprH, sp.dist);
+    }
+  }
+
+  // зерно
+  ctx.save();
+  ctx.globalAlpha=0.16; ctx.globalCompositeOperation='multiply';
+  ctx.fillStyle=noisePattern; ctx.fillRect(0,0,W,H);
+  ctx.restore();
+
+  // виньетка + полярность
+  const pc = player.polarity>0?[156,74,92]:[74,90,125];
+  const va = 0.3+flashPol*0.35;
+  const vig=ctx.createRadialGradient(W/2,H/2,H/3,W/2,H/2,W*0.7);
+  vig.addColorStop(0,'rgba(0,0,0,0)');
+  vig.addColorStop(0.65,`rgba(${pc[0]},${pc[1]},${pc[2]},${va*0.25})`);
+  vig.addColorStop(1,`rgba(${pc[0]*0.3|0},${pc[1]*0.3|0},${pc[2]*0.3|0},${va})`);
+  ctx.fillStyle=vig; ctx.fillRect(0,0,W,H);
+
+  if (flashHit>0) { ctx.fillStyle=`rgba(160,40,50,${flashHit*0.45})`; ctx.fillRect(0,0,W,H); flashHit=Math.max(0,flashHit-0.035); }
+  if (flashPol>0) flashPol=Math.max(0,flashPol-0.03);
+}
+
+function drawEnemySprite(e, x, y, w, h, dist) {
+  const shade=Math.max(0.45,1-dist/MAX_DEPTH);
+  const cx=x+w/2, cy=y+h/2;
+  const br=1+Math.sin(e.breath)*0.025;
+  const cr=parseInt(e.col.substr(1,2),16), cg2=parseInt(e.col.substr(3,2),16), cb=parseInt(e.col.substr(5,2),16);
+  const fr=cr*shade|0, fg=cg2*shade|0, fb=cb*shade|0;
+  const fl=e.hitF;
+  const rr=Math.min(255,fr+fl*180)|0, gg=Math.min(255,fg+fl*120)|0, bb=Math.min(255,fb+fl*120)|0;
+  const mc=`rgb(${rr},${gg},${bb})`, dc=`rgb(${rr*0.55|0},${gg*0.55|0},${bb*0.55|0})`;
+
+  ctx.save(); ctx.translate(cx,cy); ctx.scale(br,br); ctx.translate(-cx,-cy);
+
+  // тень
+  ctx.fillStyle='rgba(0,0,0,0.3)';
+  ctx.beginPath(); ctx.ellipse(cx,y+h*0.93,w*0.3,h*0.035,0,0,Math.PI*2); ctx.fill();
+
+  if (e.type==='boss') {
+    ctx.fillStyle=mc;
+    ctx.fillRect(cx-w*0.35,cy-h*0.05,w*0.7,h*0.52);
+    ctx.beginPath(); ctx.arc(cx,cy-h*0.18,w*0.26,0,Math.PI*2); ctx.fill();
+    // корона
+    ctx.fillStyle=`rgba(230,190,90,${shade})`;
+    ctx.beginPath();
+    ctx.moveTo(cx-w*0.22,cy-h*0.33); ctx.lineTo(cx-w*0.12,cy-h*0.46);
+    ctx.lineTo(cx-w*0.03,cy-h*0.38); ctx.lineTo(cx,cy-h*0.48);
+    ctx.lineTo(cx+w*0.03,cy-h*0.38); ctx.lineTo(cx+w*0.12,cy-h*0.46);
+    ctx.lineTo(cx+w*0.22,cy-h*0.33); ctx.closePath(); ctx.fill();
+    // глаз
+    const ep=0.5+0.5*Math.sin(e.breath*2);
+    ctx.fillStyle=`rgba(255,180,100,${0.5+ep*0.5})`;
+    ctx.beginPath(); ctx.arc(cx,cy-h*0.18,w*0.07,0,Math.PI*2); ctx.fill();
+    // аура
+    const ag=ctx.createRadialGradient(cx,cy,0,cx,cy,w*0.65);
+    ag.addColorStop(0,`rgba(200,80,80,${0.12+ep*0.1})`); ag.addColorStop(1,'rgba(200,80,80,0)');
+    ctx.fillStyle=ag; ctx.fillRect(cx-w*0.65,cy-w*0.65,w*1.3,w*1.3);
+  } else if (e.type==='shield') {
+    ctx.fillStyle=mc; ctx.fillRect(cx-w*0.25,cy-h*0.05,w*0.5,h*0.48);
+    ctx.beginPath(); ctx.arc(cx,cy-h*0.18,w*0.18,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle=`rgba(200,180,140,${shade})`;
+    ctx.beginPath(); ctx.ellipse(cx-w*0.32,cy+h*0.05,w*0.1,h*0.18,0,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle=dc; ctx.lineWidth=2; ctx.stroke();
+  } else if (e.type==='archer') {
+    ctx.globalAlpha=0.7;
+    ctx.fillStyle=mc; ctx.fillRect(cx-w*0.16,cy-h*0.05,w*0.32,h*0.42);
+    ctx.beginPath(); ctx.arc(cx,cy-h*0.18,w*0.13,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle=dc; ctx.lineWidth=Math.max(2,w*0.03);
+    ctx.beginPath(); ctx.arc(cx-w*0.28,cy,w*0.22,-Math.PI/2.5,Math.PI/2.5); ctx.stroke();
+    ctx.globalAlpha=1;
+  } else if (e.type==='spear') {
+    ctx.fillStyle=mc; ctx.fillRect(cx-w*0.2,cy-h*0.05,w*0.4,h*0.45);
+    ctx.beginPath(); ctx.arc(cx,cy-h*0.18,w*0.15,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle=dc; ctx.lineWidth=Math.max(2,w*0.035);
+    ctx.beginPath(); ctx.moveTo(cx+w*0.28,cy-h*0.38); ctx.lineTo(cx+w*0.28,cy+h*0.35); ctx.stroke();
+    ctx.fillStyle='#c9b896';
+    ctx.beginPath(); ctx.moveTo(cx+w*0.28,cy-h*0.43); ctx.lineTo(cx+w*0.23,cy-h*0.33); ctx.lineTo(cx+w*0.33,cy-h*0.33); ctx.closePath(); ctx.fill();
+  } else {
+    // pawn
+    ctx.fillStyle=mc; ctx.fillRect(cx-w*0.2,cy-h*0.05,w*0.4,h*0.42);
+    ctx.beginPath(); ctx.arc(cx,cy-h*0.18,w*0.15,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle=dc; ctx.fillRect(cx-w*0.2,cy+h*0.22,w*0.4,h*0.09);
+    ctx.fillStyle='rgba(20,15,10,0.7)';
+    ctx.fillRect(cx-w*0.09,cy-h*0.2,w*0.18,h*0.025);
+  }
+  ctx.restore();
+
+  // магнитное кольцо
+  const mq=e.q>0?`rgba(200,90,110,${shade*0.65})`:`rgba(110,140,200,${shade*0.65})`;
+  ctx.strokeStyle=mq; ctx.lineWidth=Math.max(1.5,w*0.018);
+  ctx.setLineDash([4,4]);
+  ctx.beginPath(); ctx.arc(cx,cy+h*0.04,w*0.48,0,Math.PI*2); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // HP бар
+  if (e.hp<e.maxHp) {
+    const bw=w*0.65;
+    ctx.fillStyle='rgba(20,15,10,0.65)'; ctx.fillRect(cx-bw/2,y+h*0.01,bw,4);
+    ctx.fillStyle=e.type==='boss'?'#e8b860':'#c9637a';
+    ctx.fillRect(cx-bw/2,y+h*0.01,bw*(e.hp/e.maxHp),4);
+  }
+}
+
+function drawItemSprite(it, x, y, w, h, dist) {
+  const shade=Math.max(0.5,1-dist/MAX_DEPTH);
+  const cx=x+w/2, cy=y+h/2;
+  const pulse=0.5+0.5*Math.sin(performance.now()/300);
+  ctx.fillStyle=`rgba(100,200,120,${0.5*pulse*shade})`;
+  ctx.beginPath(); ctx.arc(cx,cy,w*0.25,0,Math.PI*2); ctx.fill();
+  ctx.strokeStyle=`rgba(80,180,100,${0.7*shade})`; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(cx,cy,w*0.35,0,Math.PI*2); ctx.stroke();
+  // крест
+  ctx.strokeStyle=`rgba(255,255,255,${0.6*shade})`; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(cx,cy-w*0.12); ctx.lineTo(cx,cy+w*0.12); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx-w*0.12,cy); ctx.lineTo(cx+w*0.12,cy); ctx.stroke();
+}
+
+// ─── UI ─────────────────────────────────────────────────────
+function drawUI() {
+  const p = player;
+  const now = performance.now();
+  const beatInfo = getBeatInfo();
+
+  // HP капли
+  ctx.textAlign='left'; ctx.font='bold 13px Georgia';
+  ctx.fillStyle='rgba(232,220,196,0.85)'; ctx.fillText('ЖИЗНЬ',18,26);
+  for (let i=0;i<p.maxHp;i++) {
+    ctx.fillStyle=i<p.hp?'#c9637a':'rgba(156,74,92,0.2)';
+    ctx.beginPath(); ctx.arc(26+i*17,48,5.5,0,Math.PI*2); ctx.fill();
+    if (i<p.hp) { ctx.fillStyle='rgba(255,200,210,0.35)'; ctx.beginPath(); ctx.arc(24+i*17,46,1.8,0,Math.PI*2); ctx.fill(); }
+  }
+
+  // Groove
+  ctx.font='bold 11px Georgia'; ctx.fillStyle='rgba(232,220,196,0.65)'; ctx.fillText('РИТМ',18,72);
+  ctx.fillStyle='rgba(20,15,10,0.45)'; ctx.fillRect(62,65,170,7);
+  const gc=p.groove>70?'#d4b070':p.groove>30?'#a8845a':'#c9637a';
+  ctx.fillStyle=gc; ctx.fillRect(62,65,170*(p.groove/100),7);
+
+  // Этаж
+  ctx.textAlign='right'; ctx.font='bold 20px Georgia'; ctx.fillStyle='rgba(232,220,196,0.9)';
+  ctx.fillText('Этаж '+floorNum, W-18, 30);
+
+  // Полярность
+  ctx.font='bold 15px Georgia';
+  const pc=p.polarity>0?'#d4738a':'#7a9fcf';
+  ctx.fillStyle=pc;
+  ctx.fillText(p.polarity>0?'🜅 РУБИН · притяжение':'🜔 САПФИР · отталкивание', W-18, 56);
+  if (p.polT>0) { ctx.font='italic 11px Georgia'; ctx.fillStyle='rgba(232,220,196,0.45)'; ctx.fillText('перезарядка '+p.polT, W-18, 72); }
+
+  // Тактовые точки
+  const bi = beatInfo.beat%4;
+  const dotY=H-38, dsx=W/2-70;
+  for (let i=0;i<4;i++) {
+    const strong=i===0||i===2;
+    const cur=i===bi;
+    const r=strong?10:6.5;
+    ctx.fillStyle=cur?'#e8dcc4':'rgba(232,220,196,0.22)';
+    ctx.beginPath(); ctx.arc(dsx+i*47,dotY,r,0,Math.PI*2); ctx.fill();
+    if (cur) {
+      const pu=1-beatInfo.phase;
+      ctx.strokeStyle=`rgba(232,220,196,${pu*0.55})`; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(dsx+i*47,dotY,r+9*beatInfo.phase,0,Math.PI*2); ctx.stroke();
+    }
+  }
+  // дуга таймера
+  ctx.strokeStyle=`rgba(232,220,196,${0.25+(1-beatInfo.phase)*0.3})`; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(W/2,dotY,28,-Math.PI/2,-Math.PI/2+(1-beatInfo.phase)*Math.PI*2); ctx.stroke();
+
+  // вспышки timing
+  if (flashPerfect>0) {
+    ctx.textAlign='center'; ctx.font='bold 34px Georgia';
+    ctx.fillStyle=`rgba(212,176,112,${flashPerfect})`; ctx.fillText('✦ PERFECT ✦',W/2,H/2-70);
+    flashPerfect=Math.max(0,flashPerfect-0.035);
+  } else if (flashGood>0) {
+    ctx.textAlign='center'; ctx.font='bold 26px Georgia';
+    ctx.fillStyle=`rgba(168,132,90,${flashGood})`; ctx.fillText('good',W/2,H/2-70);
+    flashGood=Math.max(0,flashGood-0.045);
+  } else if (flashMiss>0) {
+    ctx.textAlign='center'; ctx.font='bold 26px Georgia';
+    ctx.fillStyle=`rgba(200,100,120,${flashMiss})`; ctx.fillText('мимо',W/2,H/2-70);
+    flashMiss=Math.max(0,flashMiss-0.045);
+  }
+
+  // сообщение
+  if (messageText && now-messageTimer<2500) {
+    const a=1-(now-messageTimer)/2500;
+    ctx.textAlign='center'; ctx.font='italic bold 24px Georgia';
+    ctx.fillStyle=`rgba(232,220,196,${a})`; ctx.fillText(messageText,W/2,H/2-120);
+  }
+
+  // состояние groove
+  if (p.groove<10) {
+    ctx.textAlign='center'; ctx.font='italic bold 17px Georgia';
+    const pu=0.5+0.5*Math.sin(now/140);
+    ctx.fillStyle=`rgba(200,80,100,${0.5+pu*0.5})`; ctx.fillText('· РАССТРОЕН · урон ×2 ·',W/2,105);
+  } else if (p.groove>=90) {
+    ctx.textAlign='center'; ctx.font='italic bold 17px Georgia';
+    const pu=0.5+0.5*Math.sin(now/180);
+    ctx.fillStyle=`rgba(212,176,112,${0.5+pu*0.5})`; ctx.fillText('✦ ВАЛЬС · сила ×1.25 ✦',W/2,105);
+  }
+
+  // миникарта
+  drawMinimap();
+}
+
+function drawMinimap() {
+  const ms=120, mx=W-ms-15, my=15, ts=ms/MAP;
+  ctx.fillStyle='rgba(15,10,8,0.6)';
+  ctx.fillRect(mx-3,my-3,ms+6,ms+6);
+  for (let y=0;y<MAP;y++) for (let x=0;x<MAP;x++) {
+    if (map[y][x]===0) { ctx.fillStyle='rgba(180,150,110,0.5)'; ctx.fillRect(mx+x*ts,my+y*ts,ts,ts); }
+    else if (map[y][x]===2) { ctx.fillStyle='rgba(255,220,100,0.6)'; ctx.fillRect(mx+x*ts,my+y*ts,ts,ts); }
+  }
+  // враги
+  for (const e of enemies) {
+    if (e.hp<=0) continue;
+    ctx.fillStyle=e.q>0?'rgba(200,90,110,0.7)':'rgba(110,140,200,0.7)';
+    ctx.fillRect(mx+e.x*ts-1,my+e.y*ts-1,3,3);
+  }
+  // игрок
+  ctx.fillStyle='#e8dcc4';
+  ctx.beginPath(); ctx.arc(mx+player.x*ts,my+player.y*ts,2.5,0,Math.PI*2); ctx.fill();
+  // направление
+  ctx.strokeStyle='#e8dcc4'; ctx.lineWidth=1.5;
+  ctx.beginPath();
+  ctx.moveTo(mx+player.x*ts,my+player.y*ts);
+  ctx.lineTo(mx+(player.x+Math.cos(player.dir)*1.5)*ts, my+(player.y+Math.sin(player.dir)*1.5)*ts);
+  ctx.stroke();
+}
+
+// ─── Ритм ───────────────────────────────────────────────────
+function getBeatInfo() {
+  if (!audioCtx) return {beat:0,phase:0,strong:false};
+  const t=(audioCtx.currentTime-beatClock)*1000;
+  if (t<0) return {beat:0,phase:0,strong:false};
+  const beat=t/BEAT_MS|0;
+  const phase=(t%BEAT_MS)/BEAT_MS;
+  return {beat, phase, strong: beat%4===0||beat%4===2};
+}
+
+function timingQuality() {
+  const {phase}=getBeatInfo();
+  const d=Math.min(phase,1-phase)*BEAT_MS;
+  if (d<PERFECT_WIN*BEAT_MS) return 'perfect';
+  if (d<GOOD_WIN*BEAT_MS) return 'good';
+  return 'miss';
+}
+
+function recordTiming(q) {
+  if (q==='perfect') { flashPerfect=1; player.groove=Math.min(100,player.groove+4); }
+  else if (q==='good') { flashGood=1; player.groove=Math.min(100,player.groove+1); }
+  else { flashMiss=1; player.groove=Math.max(0,player.groove-8); }
+}
+
+// ─── Действия ───────────────────────────────────────────────
+function tryMove(fwd) {
+  if (player.moveT>0) return;
+  const dx=Math.cos(player.dir)*MOVE_SPEED*fwd;
+  const dy=Math.sin(player.dir)*MOVE_SPEED*fwd;
+  const nx=player.x+dx, ny=player.y+dy;
+  if (nx<0.3||ny<0.3||nx>=MAP-0.3||ny>=MAP-0.3) return;
+  if (map[ny|0][nx|0]>0 && map[ny|0][nx|0]!==2) return;
+  // не врезаться во врага
+  for (const e of enemies) {
+    if (e.hp>0) { const ex=e.x-nx,ey=e.y-ny; if (ex*ex+ey*ey<0.3) return; }
+  }
+  player.x=nx; player.y=ny;
+  player.moveT=1;
+  sndStep();
+  // проверка выхода
+  if (map[ny|0][nx|0]===2) {
+    const bossAlive=enemies.some(e=>e.type==='boss'&&e.hp>0);
+    if (!bossAlive) { nextFloor(); }
+    else { messageText='Сначала победи Сердце метеорита'; messageTimer=performance.now(); }
+  }
+  // подбор предметов
+  for (const it of items) {
+    if (!it.taken) { const ix=it.x-nx,iy=it.y-ny; if (ix*ix+iy*iy<0.4) { it.taken=true; player.hp=Math.min(player.maxHp,player.hp+3); messageText='+3 жизни'; messageTimer=performance.now(); tone(400,0.15,'sine',0.15); } }
+  }
+}
+
+function tryRotate(dir) {
+  if (player.rotT>0) return;
+  player.dir+=ROT_SPEED*dir;
+  player.rotT=1;
+}
+
+function tryAttack() {
+  if (player.attackT>0) return;
+  const adx=Math.cos(player.dir), ady=Math.sin(player.dir);
+  for (const e of enemies) {
+    if (e.hp<=0) continue;
+    const dx=e.x-player.x, dy=e.y-player.y;
+    const dot=dx*adx+dy*ady;
+    if (dot>0.3 && dot<1.8) {
+      const cross=Math.abs(dx*ady-dy*adx);
+      if (cross<0.5) {
+        let dmg=2;
+        if ((player.polarity>0&&e.q>0)||(player.polarity<0&&e.q<0)) dmg=3;
+        e.hp-=dmg; e.hitF=1; sndHit();
+        if (e.hp<=0) { messageText=e.type==='boss'?'Сердце метеорита повержено!':e.type==='pawn'?'Пешка повержена':e.type==='spear'?'Копейщик повержен':e.type==='archer'?'Лучник повержен':'Щитоносец повержен'; messageTimer=performance.now(); }
+        player.attackT=2;
+        return;
+      }
+    }
+  }
+  tone(90,0.07,'triangle',0.06);
+  player.attackT=1;
+}
+
+function tryPolarity() {
+  const bi=getBeatInfo();
+  if (!bi.strong || player.polT>0) return;
+  player.polarity*=-1;
+  player.polT=2;
+  flashPol=1;
+  sndPolarity(player.polarity);
+}
+
+function damagePlayer(dmg) {
+  const m=player.groove<10?2:player.groove<30?1.5:1;
+  player.hp-=Math.max(1,dmg*m|0);
+  flashHit=1; sndHurt();
+  if (player.hp<=0) { player.hp=0; player.alive=false; gameState='dead'; deathReason='Погиб в замке'; sndDeath(); }
+}
+
+function nextFloor() {
+  floorNum++;
+  player.hp=Math.min(player.maxHp,player.hp+3);
+  generateFloor();
+  messageText='Этаж '+floorNum; messageTimer=performance.now();
+  if (audioCtx) beatClock=audioCtx.currentTime+0.1;
+}
+
+// ─── ИИ врагов ──────────────────────────────────────────────
+function updateEnemies(dt) {
+  for (const e of enemies) {
+    if (e.hp<=0) continue;
+    e.moveCd-=dt; e.atkCd-=dt; e.breath+=dt*3;
+    if (e.hitF>0) e.hitF=Math.max(0,e.hitF-dt*2);
+    const dx=player.x-e.x, dy=player.y-e.y;
+    const dist=Math.sqrt(dx*dx+dy*dy);
+    const F=180*player.polarity*e.q/(dist*dist+0.25);
+
+    if (e.type==='archer') {
+      if (e.atkCd<=0 && dist<6 && dist>0.5) {
+        damagePlayer(Math.max(1,e.dmg-(dist/3|0)));
+        e.atkCd=4; tone(500,0.08,'square',0.08);
+      }
+      if (e.moveCd<=0) {
+        if (dist<3) {
+          const mx=dx>0?-1:1, my=dy>0?-1:1;
+          tryMoveEnemy(e,mx,0)||tryMoveEnemy(e,0,my);
+        }
+        e.moveCd=2;
+      }
+    } else {
+      if (dist<=1.15) {
+        if (e.atkCd<=0) { damagePlayer(e.dmg); e.atkCd=2; }
+      } else if (e.moveCd<=0) {
+        let mx=0,my=0;
+        if (Math.abs(dx)>=Math.abs(dy)) mx=dx>0?1:-1; else my=dy>0?1:-1;
+        if (F>2.5&&Math.random()<0.55) { mx=-mx; my=-my; }
+        tryMoveEnemy(e,mx,my);
+        if (F<-1&&Math.random()<0.3) tryMoveEnemy(e,mx,my);
+        e.moveCd=1/e.spd*0.016;
+      }
+    }
+  }
+}
+
+function tryMoveEnemy(e, mx, my) {
+  if (!mx&&!my) return false;
+  for (const [dx,dy] of [[mx,my],[mx,0],[0,my]]) {
+    if (!dx&&!dy) continue;
+    const nx=e.x+dx, ny=e.y+dy;
+    if (nx<0.5||ny<0.5||nx>=MAP-0.5||ny>=MAP-0.5) continue;
+    if (map[ny|0][nx|0]>0) continue;
+    if (enemies.some(o=>o!==e&&o.hp>0&&Math.abs(o.x-nx)<0.5&&Math.abs(o.y-ny)<0.5)) continue;
+    e.x=nx; e.y=ny; return true;
+  }
+  return false;
+}
+
+// ─── Ввод ───────────────────────────────────────────────────
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (gameState==='menu') { gameState='play'; initAudio(); beatClock=audioCtx.currentTime+0.1; return; }
+  if (gameState==='dead') { if (e.key==='r'||e.key==='к') restartGame(); return; }
+  if (gameState!=='play') return;
+  initAudio();
+  const q=timingQuality();
+  const act = fn => { if (q!=='miss') fn(); recordTiming(q); };
+
+  if (e.key==='w'||e.key==='ц'||e.key==='arrowup') act(()=>tryMove(1));
+  else if (e.key==='s'||e.key==='ы'||e.key==='arrowdown') act(()=>tryMove(-1));
+  else if (e.key==='a'||e.key==='ф'||e.key==='arrowleft') act(()=>tryRotate(-1));
+  else if (e.key==='d'||e.key==='в'||e.key==='arrowright') act(()=>tryRotate(1));
+  else if (e.key===' ') { e.preventDefault(); tryPolarity(); }
+  else if (e.key==='j'||e.key==='о') { if (q!=='miss'&&player.attackT<=0) { tryAttack(); recordTiming(q); } else recordTiming(q==='miss'?'miss':'good'); }
+});
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()]=false; });
+
+// Непрерывное движение при зажатии (в такт)
+let heldMoveTimer = 0;
+function handleHeldKeys(dt) {
+  if (gameState!=='play') return;
+  heldMoveTimer += dt;
+  if (heldMoveTimer >= 0.15) {
+    heldMoveTimer = 0;
+    const q = timingQuality();
+    if (keys['w']||keys['ц']) { if(q!=='miss') tryMove(1); }
+    if (keys['s']||keys['ы']) { if(q!=='miss') tryMove(-1); }
+    if (keys['a']||keys['ф']) { if(q!=='miss') tryRotate(-1); }
+    if (keys['d']||keys['в']) { if(q!=='miss') tryRotate(1); }
+  }
+}
+
+// ─── Рестарт ────────────────────────────────────────────────
+function restartGame() {
+  floorNum=1;
+  resetPlayer();
+  gameState='play';
+  generateFloor();
+  messageText='Этаж 1'; messageTimer=performance.now();
+  if (audioCtx) beatClock=audioCtx.currentTime+0.1;
+}
+
+// ─── Главный цикл ───────────────────────────────────────────
+let lastTime=0, lastBeatNum=-1;
+function loop(ts) {
+  const dt=Math.min(0.05,(ts-lastTime)/1000);
+  lastTime=ts;
+
+  if (gameState==='play') {
+    // кулдауны
+    if (player.moveT>0) player.moveT-=dt*8;
+    if (player.rotT>0) player.rotT-=dt*8;
+    if (player.attackT>0) player.attackT-=dt;
+    if (player.polT>0) player.polT-=dt;
+
+    // ритм-тик
+    if (audioCtx) {
+      const bi=getBeatInfo();
+      if (bi.beat!==lastBeatNum && bi.beat>=0) {
+        lastBeatNum=bi.beat;
+        sndBeat(bi.strong);
+        updateEnemies(dt);
+      }
+    }
+    handleHeldKeys(dt);
+  }
+
+  // рендер
+  const strips = gameState==='play' ? castRays() : [];
+  ctx.clearRect(0,0,W,H);
+
+  if (gameState==='menu') {
+    drawMenu();
+  } else if (gameState==='play') {
+    drawScene(strips);
+    drawUI();
+  } else if (gameState==='dead') {
+    drawScene(strips);
+    drawDeathScreen();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+function drawMenu() {
+  ctx.fillStyle='#1a1410'; ctx.fillRect(0,0,W,H);
+  // акварельный фон
+  const now=performance.now()/1000;
+  const blobs=[{c:[156,74,92],a:0.08},{c:[90,125,106],a:0.08},{c:[74,90,125],a:0.08},{c:[184,148,90],a:0.07}];
+  for (let i=0;i<blobs.length;i++) {
+    const b=blobs[i];
+    const bx=(Math.sin(now*0.15+i*1.7)*0.5+0.5)*W;
+    const by=(Math.cos(now*0.12+i*2.3)*0.5+0.5)*H;
+    const g=ctx.createRadialGradient(bx,by,0,bx,by,300);
+    g.addColorStop(0,`rgba(${b.c[0]},${b.c[1]},${b.c[2]},${b.a})`);
+    g.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  }
+  ctx.textAlign='center';
+  ctx.fillStyle='#e8dcc4'; ctx.font='bold 52px Georgia';
+  ctx.fillText('МАГНИТНЫЙ ВАЛЬС',W/2,H/2-90);
+  ctx.font='italic 20px Georgia'; ctx.fillStyle='#c9637a';
+  ctx.fillText('Ритм-рогалик осаждённого замка',W/2,H/2-50);
+  ctx.font='15px Georgia'; ctx.fillStyle='#c9b896';
+  const lines=['Танцуй в такт сердца замка — иначе его стены станут твоей могилой.',
+    '','WASD / стрелки — движение и поворот (строго в такт)',
+    'SPACE — смена полярности (только на сильной доле)','J — атака ближнего боя',
+    '','Рубин притягивает · Сапфир отталкивает',
+    'Победи Сердце метеорита, чтобы спуститься глубже'];
+  for (let i=0;i<lines.length;i++) ctx.fillText(lines[i],W/2,H/2+5+i*22);
+  ctx.font='bold 17px Georgia'; ctx.fillStyle='#e8dcc4';
+  const pu=0.5+0.5*Math.sin(now*2.5);
+  ctx.globalAlpha=0.6+pu*0.4;
+  ctx.fillText('· Нажми любую клавишу ·',W/2,H/2+220);
+  ctx.globalAlpha=1;
+}
+
+function drawDeathScreen() {
+  ctx.fillStyle='rgba(15,10,8,0.82)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#e8dcc4'; ctx.font='bold 48px Georgia';
+  ctx.fillText('Хроника оборвалась',W/2,H/2-50);
+  ctx.font='italic 20px Georgia'; ctx.fillStyle='#c9b896';
+  ctx.fillText(`Этаж ${floorNum} · Замок запомнил твой шаг`,W/2,H/2);
+  ctx.font='15px Georgia'; ctx.fillStyle='#a89878';
+  ctx.fillText('Нажми R для новой попытки',W/2,H/2+50);
+}
+
+// ─── Старт ──────────────────────────────────────────────────
+buildNoise();
+resetPlayer();
+generateFloor();
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
